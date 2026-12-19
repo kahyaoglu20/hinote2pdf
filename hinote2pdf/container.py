@@ -148,7 +148,8 @@ def _verify_hashes(zf, names, raw, warnings):
     except (ValueError, OSError):
         warnings.append("custom_md.jhinote is unreadable")
         return
-    expected = {e.get("fileNameMdStr"): e.get("fileMdStr") for e in md.get("customMdContents", [])}
+    expected = {e.get("fileNameMdStr"): (e.get("fileMdStr") or "").lower()
+                for e in md.get("customMdContents", [])}
     for name in names:
         if not name.startswith("files/") or name.endswith("/"):
             continue

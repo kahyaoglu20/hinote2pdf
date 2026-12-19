@@ -54,6 +54,7 @@ class Options:
     embed_source: bool = False   # attach the original .hinote to the PDF
     weight: float = 1.0          # scale every tip (1.0 = true stroke geometry)
     quality: str = "lossless"    # "lossless" (exact geometry) or "hq" (high-quality lossy, smaller)
+    template: bool = True        # draw the note's paper template (dot grid etc.)
 
 
 def num(v, digits=4):
@@ -560,6 +561,234 @@ def _background_xobject(b, reader, index):
     return ref, cm, W, H
 
 
+def _image_xobject(b, data):
+    """Embed PNG/JPEG bytes as an image XObject (with an SMask when it has transparency)."""
+    from PIL import Image
+
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    w, h = im.size
+    has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
+    smask_ref = None
+    if has_alpha:
+        rgba = im.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        if alpha.getextrema() != (255, 255):
+            sm = DecodedStreamObject()
+            sm.set_data(alpha.tobytes())
+            sm[_name("/Type")] = _name("/XObject")
+            sm[_name("/Subtype")] = _name("/Image")
+            sm[_name("/Width")] = NumberObject(w)
+            sm[_name("/Height")] = NumberObject(h)
+            sm[_name("/ColorSpace")] = _name("/DeviceGray")
+            sm[_name("/BitsPerComponent")] = NumberObject(8)
+            smask_ref = b.add(sm.flate_encode())
+        rgb = rgba.convert("RGB")
+    else:
+        rgb = im.convert("RGB")
+    img = DecodedStreamObject()
+    img.set_data(rgb.tobytes())
+    img[_name("/Type")] = _name("/XObject")
+    img[_name("/Subtype")] = _name("/Image")
+    img[_name("/Width")] = NumberObject(w)
+    img[_name("/Height")] = NumberObject(h)
+    img[_name("/ColorSpace")] = _name("/DeviceRGB")
+    img[_name("/BitsPerComponent")] = NumberObject(8)
+    if smask_ref is not None:
+        img[_name("/SMask")] = smask_ref
+    return b.add(img.flate_encode())
+
+
+def _place_xobject_ops(res, ref, el, W, H):
+    """Content-stream operators that place a unit XObject at an element's rectangle."""
+    x = float(el.get("positionX", 0)) * W
+    y_top = float(el.get("positionY", 0)) * H
+    w = float(el.get("width", 0)) * W
+    h = float(el.get("height", 0)) * H
+    if w <= 0 or h <= 0:
+        return []
+    y = H - y_top - h
+    angle = float(el.get("angle", 0) or 0)
+    if angle:
+        rad = -math.radians(angle)
+        c, sn = math.cos(rad), math.sin(rad)
+        cx, cy = x + w / 2.0, y + h / 2.0
+        m = [w * c, w * sn, -h * sn, h * c, cx - (w * c - h * sn) / 2.0, cy - (w * sn + h * c) / 2.0]
+        cm = " ".join(num(v) for v in m)
+    else:
+        cm = "%s 0 0 %s %s %s" % (num(w), num(h), num(x), num(y))
+    return ["q %s cm %s Do Q" % (cm, res.xobject(ref))]
+
+
+_FONT_CANDIDATES = (
+    r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\msyh.ttf", r"C:\Windows\Fonts\msyhbd.ttc",
+    r"C:\Windows\Fonts\simsun.ttc", r"C:\Windows\Fonts\simhei.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+)
+
+
+def _find_cjk_font():
+    for path in _FONT_CANDIDATES:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _text_element_ops(b, res, el, W, H, cache, warnings, page_number):
+    """Render an elementType 0 (typed text box) as a high-resolution RGBA image."""
+    import html as htmlmod
+    import re
+    from PIL import Image, ImageDraw, ImageFont
+
+    if el.get("isDelete"):
+        return []
+    text = el.get("contentText") or ""
+    raw_html = el.get("html") or ""
+    if not text:
+        text = htmlmod.unescape(re.sub(r"<[^>]+>", "", raw_html))
+    text = text.strip()
+    if not text:
+        return []
+    color = (0, 0, 0)
+    m = re.search(r"color\s*=\s*[\"']?#([0-9A-Fa-f]{6,8})", raw_html)
+    if m:
+        hx = m.group(1)[-6:]
+        color = tuple(int(hx[i:i + 2], 16) for i in (0, 2, 4))
+    font_path = _find_cjk_font()
+    if not font_path:
+        warnings.append("page %d: text box skipped: no Chinese font found on this system" % page_number)
+        return []
+    w_pt = float(el.get("width", 0)) * W
+    h_pt = float(el.get("height", 0)) * H
+    if w_pt <= 0 or h_pt <= 0:
+        return []
+    scale = float(el.get("scale") or 1.0)
+    if scale <= 0:
+        scale = 1.0
+    # Huawei Notes stores a text box as a frame (position/width/height) plus a zoom
+    # factor; the frame is drawn scaled by `scale`, centred horizontally and anchored
+    # to the bottom of the frame, as the page preview shows.
+    cw_pt = w_pt * scale
+    ch_pt = h_pt * scale
+    base_pt = 15.0 * scale
+    key = ("text", el.get("id"), text, color, cw_pt, ch_pt, scale)
+    if key not in cache:
+        RES = 8.0
+        max_w = max(1, int(round(cw_pt * RES)))
+        max_h = max(1, int(round(ch_pt * RES)))
+        pad = max(1, int(round(0.5 * RES)))
+        tokens = re.findall(r"[A-Za-z0-9]+|\s+|.", text)
+        chosen = None
+        for step in range(40):
+            font_pt = base_pt * (0.92 ** step)
+            font_px = max(1, int(round(font_pt * RES)))
+            try:
+                font = ImageFont.truetype(font_path, font_px, index=0)
+            except Exception as e:
+                warnings.append("page %d: text box skipped: font unreadable (%s)" % (page_number, e))
+                cache[key] = None
+                return []
+            line_h = max(1, int(round(1.4 * font_px)))
+            lines, cur = [], ""
+            for tok in tokens:
+                if tok.isspace():
+                    tok = " " if cur else ""
+                trial = cur + tok
+                if font.getlength(trial) <= max_w - 2 * pad or not cur:
+                    cur = trial
+                else:
+                    lines.append(cur.rstrip())
+                    cur = tok.lstrip()
+            if cur.strip():
+                lines.append(cur.rstrip())
+            total_h = len(lines) * line_h
+            if total_h <= max_h - 2 * pad or step == 39:
+                chosen = (font, font_px, line_h, lines)
+                break
+        if chosen is None:
+            cache[key] = None
+            return []
+        font, font_px, line_h, lines = chosen
+        img = Image.new("RGBA", (max_w, max_h), (255, 255, 255, 0))
+        draw = ImageDraw.Draw(img)
+        y = max(pad, max_h - pad - len(lines) * line_h)
+        for line in lines:
+            draw.text((pad, y), line, font=font, fill=color + (255,))
+            y += line_h
+        bio = io.BytesIO()
+        img.save(bio, format="PNG")
+        try:
+            cache[key] = _image_xobject(b, bio.getvalue())
+        except Exception as e:
+            warnings.append("page %d: text box could not be embedded (%s)" % (page_number, e))
+            cache[key] = None
+    ref = cache[key]
+    if ref is None:
+        return []
+    x_img = float(el.get("positionX", 0)) * W + (w_pt - cw_pt) / 2.0
+    y_top_img = float(el.get("positionY", 0)) * H + (h_pt - ch_pt)
+    placed = dict(el, positionX=x_img / W, positionY=y_top_img / H,
+                  width=cw_pt / W, height=ch_pt / H, angle=0)
+    return _place_xobject_ops(res, ref, placed, W, H)
+
+
+def _element_image_ops(b, res, note, el, W, H, cache, warnings, page_number):
+    """Draw one page element (inserted image or typed text box); returns content-stream operators."""
+    if el.get("isDelete"):
+        return []
+    etype = el.get("elementType")
+    if etype == 0:
+        return _text_element_ops(b, res, el, W, H, cache, warnings, page_number)
+    if etype != 1:
+        warnings.append("page %d: page element of type %s is not converted yet"
+                        % (page_number, etype))
+        return []
+    import posixpath
+    base = posixpath.basename(el.get("filePath") or "")
+    member = "files/" + base if base else None
+    if not member or member not in note.zf.namelist():
+        warnings.append("page %d: inserted image %s is missing from the note" % (page_number, base or "?"))
+        return []
+    if member not in cache:
+        try:
+            cache[member] = _image_xobject(b, note.read(member))
+        except Exception as e:
+            cache[member] = None
+            warnings.append("page %d: inserted image %s could not be decoded (%s)" % (page_number, base, e))
+            return []
+    ref = cache[member]
+    if ref is None:
+        return []
+    return _place_xobject_ops(res, ref, el, W, H)
+
+
+# Paper templates.  Fractions are relative to the page width/height.
+# base6: light-grey dot grid (measured from the app's own PDF export: 20.5 pt pitch on 640 pt wide page)
+_TEMPLATE_DOTS = {
+    "base6": {"x0": 11.0 / 640.0, "y0": 17.8 / 1024.0, "dx": 20.5 / 640.0, "dy": 20.5 / 1024.0,
+              "r": 0.70, "gray": 0.35},
+}
+
+
+def _template_ops(template, W, H):
+    """Vector operators for a paper template, or None if the template is unsupported."""
+    spec = _TEMPLATE_DOTS.get(template)
+    if spec is None:
+        return None
+    r = spec["r"] * (W / A4_SHORT)
+    out = ["q %s g" % num(spec["gray"])]
+    x = spec["x0"] * W
+    while x <= W:
+        y = spec["y0"] * H
+        while y <= H:
+            disc(x, H - y, r, out, 2)
+            y += spec["dy"] * H
+        x += spec["dx"] * W
+    out.append("Q")
+    return out
+
+
 def _jpeg_size(data):
     """(width, height) from a JPEG's frame header, or None."""
     if not data or data[:2] != b"\xff\xd8":
@@ -642,6 +871,7 @@ def convert(note, out_path, opts=None):
     writer = PdfWriter()
     b = _Builder(writer)
     readers, bg_cache = {}, {}
+    img_cache = {}
     seen_brushes = set()
     templates = {}            # paper template -> page numbers that use it
 
@@ -659,10 +889,6 @@ def convert(note, out_path, opts=None):
             canvas = None
         if canvas:
             warnings += ["page %d: %s" % (page.number, w) for w in canvas.warnings]
-        if page.elements:
-            warnings.append("page %d: %d page element(s) (text boxes/images) are not converted yet"
-                            % (page.number, len(page.elements)))
-
         bg = note.background_pdf(page) if opts.background else None
         if bg:
             member, index = bg
@@ -678,7 +904,7 @@ def convert(note, out_path, opts=None):
             bg_ref, bg_cm, W, H = bg_cache[(member, index)]
         else:
             W, H = _default_page_size(note, page, canvas)
-            if opts.background and page.template not in ("", "base1", None):
+            if opts.background and opts.template and page.template not in ("", "base1", None):
                 templates.setdefault(page.template, []).append(page.number)
 
         pdf_page = writer.add_blank_page(width=W, height=H)
@@ -692,6 +918,15 @@ def convert(note, out_path, opts=None):
             ops.append("q %s %s %s rg 0 0 %s %s re f Q" % (num(r), num(g), num(bl), num(W), num(H)))
         if bg:
             ops.append("q %s cm %s Do Q" % (" ".join(num(v) for v in bg_cm), res.xobject(bg_ref)))
+        elif opts.template and page.template not in ("", "base1", None):
+            tpl_ops = _template_ops(page.template, W, H)
+            if tpl_ops:
+                ops.extend(tpl_ops)
+
+        elements = sorted((e for e in page.elements if not e.get("isDelete")),
+                          key=lambda e: e.get("positionZ", 0))
+        for el in elements:
+            ops.extend(_element_image_ops(b, res, note, el, W, H, img_cache, warnings, page.number))
 
         models = []
         for st in (canvas.strokes if canvas else []):
@@ -727,8 +962,9 @@ def convert(note, out_path, opts=None):
         pdf_page[_name("/Contents")] = b.stream("\n".join(ops))
 
     for tpl, nums in templates.items():
-        warnings.append("%s %s: paper template '%s' (lines/dots) is not drawn; ink and page colour are"
-                        % ("page" if len(nums) == 1 else "pages", _ranges(nums), tpl))
+        if tpl not in _TEMPLATE_DOTS:
+            warnings.append("%s %s: paper template '%s' is not supported and was not drawn; ink and page colour are"
+                            % ("page" if len(nums) == 1 else "pages", _ranges(nums), tpl))
 
     unsupported = seen_brushes - {brushes.BRUSH_PEN, brushes.BRUSH_BALLPOINT, brushes.BRUSH_HIGHLIGHTER,
                                   brushes.BRUSH_MARKER}

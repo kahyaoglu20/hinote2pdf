@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Multimedia :: Graphics :: Graphics Conversion",
     "Topic :: Office/Business",
 ]
-dependencies = ["pypdf>=4.0"]
+dependencies = ["pypdf>=4.0", "pillow>=9.0"]
 
 [project.optional-dependencies]
 verify = ["pypdfium2", "pillow"]

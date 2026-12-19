@@ -133,6 +133,157 @@ class InkFile(unittest.TestCase):
         self.assertEqual(canvas.shapes, [])
 
 
+class Checksums(unittest.TestCase):
+    def _note_bytes(self, content, hexdigest):
+        import gzip
+        import hashlib
+        import io
+        import json
+        import zipfile
+        name = "files/abc.png"
+        md = {"customMdContents": [{
+            "fileNameMdStr": hashlib.sha256(b"abc.png").hexdigest(),
+            "fileMdStr": hexdigest,
+        }]}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr(name, content)
+            z.writestr("custom_md.jhinote", gzip.compress(json.dumps(md).encode()))
+        return name, buf.getvalue()
+
+    def test_uppercase_stored_hash_is_not_a_mismatch(self):
+        import hashlib
+        import io
+        import zipfile
+        from hinote2pdf import container
+        content = b"not really a png"
+        digest = hashlib.sha256(content).hexdigest().upper()
+        name, data = self._note_bytes(content, digest)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            warnings = []
+            container._verify_hashes(z, set(z.namelist()), {}, warnings)
+        self.assertEqual(warnings, [])
+
+    def test_real_mismatch_still_warns(self):
+        import hashlib
+        import io
+        import zipfile
+        from hinote2pdf import container
+        content = b"not really a png"
+        digest = hashlib.sha256(content).hexdigest().upper()
+        name, data = self._note_bytes(b"changed", digest)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            warnings = []
+            container._verify_hashes(z, set(z.namelist()), {}, warnings)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(name, warnings[0])
+
+
+def _make_hinote(path, page, files=None):
+    """Write a minimal one-page .hinote archive for tests."""
+    import gzip
+    import json
+    import zipfile
+    note = {"customNoteContent": {"id": "note1", "noteTitle": "test", "pageRatio": 0.625,
+                                  "pageOrientation": 0, "attachment": []}}
+    pc = {"id": "page1", "pageNumber": 1, "pageRatio": 1.6, "pageOrientation": 0,
+          "pageColor": -1, "background": "base1", "attachment": []}
+    pc.update(page)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("note1.jhinote", gzip.compress(json.dumps(note).encode()))
+        z.writestr("pages/page1.jhinote",
+                   gzip.compress(json.dumps({"customNotePageContent": pc}).encode()))
+        for name, data in (files or {}).items():
+            z.writestr(name, data)
+
+
+class PageElements(unittest.TestCase):
+    def _png(self):
+        import io
+        from PIL import Image
+        bio = io.BytesIO()
+        Image.new("RGBA", (12, 8), (200, 30, 30, 160)).save(bio, format="PNG")
+        return bio.getvalue()
+
+    def test_inserted_image_is_embedded(self):
+        el = {"id": "img1", "elementType": 1, "positionX": 0.1, "positionY": 0.2,
+              "positionZ": 10, "width": 0.3, "height": 0.1, "angle": 0, "isDelete": 0,
+              "filePath": "/data/user/0/com.huawei.hinote/files/image/pic.png"}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "note.hinote")
+            _make_hinote(src, {"pageElement": [el]}, {"files/pic.png": self._png()})
+            out = os.path.join(tmp, "out.pdf")
+            note = open_hinote(src)
+            warnings = pdfout.convert(note, out, pdfout.Options(background=False))
+            note.close()
+            self.assertFalse([w for w in warnings if "inserted image" in w or "element" in w], warnings)
+            page = PdfReader(out).pages[0]
+            assert " Do " in page.get_contents().get_data().decode("latin-1")
+            images = [o.get_object() for o in page["/Resources"]["/XObject"].values()
+                      if o.get_object().get("/Subtype") == "/Image"]
+            self.assertTrue(images)
+            self.assertTrue(any("/SMask" in im for im in images))    # alpha preserved
+
+    def test_typed_text_box_is_rendered(self):
+        if pdfout._find_cjk_font() is None:
+            self.skipTest("no Chinese font on this system")
+        el = {"id": "txt1", "elementType": 0, "positionX": 0.1, "positionY": 0.4,
+              "positionZ": 20, "width": 0.6, "height": 0.1, "angle": 0, "isDelete": 0,
+              "contentText": "测试文本框",
+              "html": '<note><element type="Text"><font color ="#FF000000">测试文本框</font></element></note>',
+              "filePath": None, "scale": 0.5}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "note.hinote")
+            _make_hinote(src, {"pageElement": [el]})
+            out = os.path.join(tmp, "out.pdf")
+            note = open_hinote(src)
+            warnings = pdfout.convert(note, out, pdfout.Options(background=False))
+            note.close()
+            self.assertFalse([w for w in warnings if "text" in w], warnings)
+            page = PdfReader(out).pages[0]
+            self.assertIn(" Do ", page.get_contents().get_data().decode("latin-1"))
+
+    def test_deleted_element_is_ignored(self):
+        el = {"id": "img1", "elementType": 1, "positionX": 0.1, "positionY": 0.2,
+              "positionZ": 10, "width": 0.3, "height": 0.1, "angle": 0, "isDelete": 1,
+              "filePath": "/data/user/0/com.huawei.hinote/files/image/missing.png"}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "note.hinote")
+            _make_hinote(src, {"pageElement": [el]})
+            out = os.path.join(tmp, "out.pdf")
+            note = open_hinote(src)
+            warnings = pdfout.convert(note, out, pdfout.Options(background=False))
+            note.close()
+            self.assertFalse([w for w in warnings if "missing" in w], warnings)
+
+
+class PaperTemplate(unittest.TestCase):
+    def test_base6_dots_drawn_by_default_and_optional(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "note.hinote")
+            _make_hinote(src, {"background": "base6"})
+            note = open_hinote(src)
+            on = os.path.join(tmp, "on.pdf")
+            off = os.path.join(tmp, "off.pdf")
+            pdfout.convert(note, on, pdfout.Options())
+            pdfout.convert(note, off, pdfout.Options(template=False))
+            note.close()
+            on_ops = PdfReader(on).pages[0].get_contents().get_data()
+            off_ops = PdfReader(off).pages[0].get_contents().get_data()
+            self.assertGreater(len(on_ops), 10000)
+            self.assertLess(len(off_ops), 1000)
+
+    def test_unknown_template_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "note.hinote")
+            _make_hinote(src, {"background": "base99"})
+            out = os.path.join(tmp, "out.pdf")
+            note = open_hinote(src)
+            warnings = pdfout.convert(note, out, pdfout.Options())
+            note.close()
+            self.assertTrue(any("not supported" in w for w in warnings), warnings)
+
+
 class PageRatio(unittest.TestCase):
     def test_ratio_read_from_preview(self):
         note = _Note({"t.jpg": _jpeg_header(763, 1080)})

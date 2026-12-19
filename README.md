@@ -84,6 +84,7 @@ hinote2pdf "my note.hinote" --ask              # choose in the options window
 | `--weight X` | scale every pen tip by X. 1 (default) is the true stroke geometry; about 1.3 matches how the tablet screen shows very thin pens, because screens round tiny tips up to whole pixels |
 | `--polyline` | join the recorded pen samples with straight segments instead of a smooth curve |
 | `--no-layers` | do not create the "Handwriting" and "Highlighter" layers |
+| `--no-template` | do not draw the note's paper template (dot grid, lines, etc.; drawn by default) |
 | `--embed-source` | attach the original `.hinote` inside the PDF, so nothing is ever lost |
 | `--dump-json` | also write every stroke and pen sample as JSON, for your own scripts |
 | `--verify` | render each converted page and compare it with the preview stored in the note (needs `pip install pypdfium2 pillow`) |
@@ -134,13 +135,16 @@ difference comes from the previews themselves: they are small pixel images in wh
 strokes are rounded up to whole pixels and look bolder than they really are.
 
 **Fully supported:** pen, ballpoint, marker and highlighter; freehand strokes, straight lines,
-rectangles and eraser cuts; imported PDF and book pages; blank and coloured paper.
+rectangles and eraser cuts; imported PDF and book pages; blank and coloured paper; inserted
+images; typed text boxes; the dot-grid paper template.
 
 **Approximated:** the pencil and the painting brushes have a grainy texture that a vector PDF
 can't express exactly. They are drawn with the tip's averaged shape, and the converter says so.
+Typed text boxes are drawn as high-resolution images, so their text is not selectable.
 
-**Not yet:** lined, dotted and grid paper patterns (the paper colour is kept), and typed text
-boxes or inserted images. The converter prints a warning when a note contains them.
+**Not yet:** lined and grid paper patterns (the dot grid is drawn by default, see `--no-template`),
+and paper templates other than the dot grid. The converter prints a warning when a note contains
+unsupported elements.
 
 ## FAQ
 

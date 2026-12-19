@@ -65,6 +65,8 @@ def run(argv=None):
                     help="lossless (default): exact stroke geometry; hq: high-quality lossy, still vector, "
                          "about 4x smaller files with no visible difference")
     ap.add_argument("--no-layers", action="store_true", help="do not create toggleable ink layers")
+    ap.add_argument("--no-template", dest="template", action="store_false",
+                    help="do not draw the note's paper template (dot grid, lines, etc.)")
     ap.add_argument("--embed-source", action="store_true", help="attach the original .hinote to the PDF")
     ap.add_argument("--dump-json", action="store_true", help="also write all decoded stroke data as JSON")
     ap.add_argument("--verify", action="store_true",
@@ -82,7 +84,8 @@ def run(argv=None):
     srcs = list(_inputs(args.inputs))
     opts = Options(annotations=args.annotations, smooth=not args.polyline,
                    background=not args.no_background, layers=not args.no_layers,
-                   embed_source=args.embed_source, weight=args.weight, quality=args.quality)
+                   embed_source=args.embed_source, weight=args.weight, quality=args.quality,
+                   template=args.template)
     if (gui or args.ask) and srcs:
         opts = _ask_options(opts, len(srcs))
         if opts is None:
@@ -157,6 +160,7 @@ def _ask_options(opts, count):
     quality = tk.StringVar(root, opts.quality)
     ann = tk.BooleanVar(root, opts.annotations)
     bold = tk.BooleanVar(root, opts.weight > 1.0)
+    tpl = tk.BooleanVar(root, opts.template)
     done = {}
 
     def finish(ok):
@@ -184,6 +188,8 @@ def _ask_options(opts, count):
                     variable=ann).grid(sticky="w", pady=1)
     ttk.Checkbutton(box, text="Bolder thin pens, as they look on the tablet screen",
                     variable=bold).grid(sticky="w", pady=1)
+    ttk.Checkbutton(box, text="Draw the paper template (dot grid, lines)",
+                    variable=tpl).grid(sticky="w", pady=1)
     buttons = ttk.Frame(frame)
     buttons.grid(sticky="e", pady=(10, 0))
     ttk.Button(buttons, text="Cancel", command=lambda: finish(False)).grid(row=0, column=0, padx=(0, 8))
@@ -198,7 +204,7 @@ def _ask_options(opts, count):
     if not done.get("ok"):
         return None
     return dataclasses.replace(opts, background=bg.get() == "with", quality=quality.get(),
-                               annotations=ann.get(),
+                               annotations=ann.get(), template=tpl.get(),
                                weight=(opts.weight if opts.weight > 1.0 else 1.3) if bold.get() else 1.0)
 
 
